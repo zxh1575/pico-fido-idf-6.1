@@ -1,0 +1,71 @@
+name: Build Pico FIDO for ESP32-S3 N16R8
+
+# Manual trigger: open the Actions tab, select this workflow, click "Run workflow".
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: 'recursive'
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git wget flex bison gperf python3 python3-pip \
+            python3-venv cmake ninja-build ccache libffi-dev libssl-dev \
+            dfu-util libusb-1.0-0
+
+      - name: Install ESP-IDF v6.1 (matches dependencies.lock idf 6.1.0)
+        run: |
+          git clone --recursive --depth 1 --branch v6.1 \
+            https://github.com/espressif/esp-idf.git "$HOME/esp-idf"
+          cd "$HOME/esp-idf"
+          ./install.sh esp32s3
+
+      # N16R8 = ESP32-S3-WROOM-1: 16MB flash + 8MB octal PSRAM.
+      # Only the essential options are pinned; the rest are auto-detected.
+      - name: Write N16R8 sdkconfig
+        run: |
+          cat > sdkconfig.defaults <<'EOF'
+          CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+          CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+          CONFIG_SPIRAM=y
+          CONFIG_SPIRAM_MODE_OCT=y
+          EOF
+
+      - name: Build firmware
+        run: |
+          source "$HOME/esp-idf/export.sh"
+          cd "$GITHUB_WORKSPACE"
+          idf.py set-target esp32s3
+          idf.py build
+
+      - name: Merge into one flashable binary
+        run: |
+          source "$HOME/esp-idf/export.sh"
+          cd "$GITHUB_WORKSPACE/build"
+          mkdir -p "$GITHUB_WORKSPACE/release"
+          esptool.py --chip ESP32-S3 merge_bin \
+            -o "$GITHUB_WORKSPACE/release/pico_fido_esp32s3_n16r8.bin" @flash_args
+
+      - name: Publish firmware to release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: pico-fido-s3-n16r8
+          name: Pico FIDO - ESP32-S3 N16R8
+          body: |
+            Auto-built for ESP32-S3-WROOM-1-N16R8 (16MB flash, 8MB octal PSRAM).
+
+            Flash:
+              esptool.py --chip ESP32-S3 write_flash 0x0 pico_fido_esp32s3_n16r8.bin
+          files: release/*.bin
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
