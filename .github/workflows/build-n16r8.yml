@@ -1,6 +1,6 @@
 name: Build Pico FIDO for ESP32-S3 N16R8
 
-# Manual trigger: open the Actions tab, select this workflow, click "Run workflow".
+# 手动触发：Actions 标签页 -> 选中本 workflow -> Run workflow
 on:
   workflow_dispatch:
 
@@ -30,22 +30,42 @@ jobs:
           cd "$HOME/esp-idf"
           ./install.sh esp32s3
 
-      # N16R8 = ESP32-S3-WROOM-1: 16MB flash + 8MB octal PSRAM.
-      # Only the essential options are pinned; the rest are auto-detected.
+      # N16R8 = ESP32-S3-WROOM-1-N16R8：16MB flash + 8MB 八线(octal) PSRAM。
+      # 关键点：SDK 的 picokeys_sdk_import.cmake 会把 SDKCONFIG_DEFAULTS 指向它自己的
+      # config/esp32/sdkconfig.defaults，根目录的 sdkconfig.defaults 不会被读取。
+      # 所以必须改 SDK 那份，否则编出来仍是 4MB flash、无 PSRAM（上次就是这个坑）。
       - name: Write N16R8 sdkconfig
         run: |
-          cat > sdkconfig.defaults <<'EOF'
-          CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
-          CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
-          CONFIG_SPIRAM=y
-          CONFIG_SPIRAM_MODE_OCT=y
-          EOF
+          C=pico-keys-sdk/config/esp32/sdkconfig.defaults
+          sed -i 's/^CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y/CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y/' "$C"
+          sed -i 's/^CONFIG_ESPTOOLPY_FLASHMODE_QIO=y/CONFIG_ESPTOOLPY_FLASHMODE_DIO=y/' "$C"
+          grep -q '^CONFIG_SPIRAM=y' "$C" || cat >> "$C" <<'EOF'
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+EOF
+          echo '--- effective N16R8 defaults ---'
+          grep -E 'FLASHSIZE|FLASHMODE|SPIRAM' "$C"
 
       - name: Build firmware
         run: |
           source "$HOME/esp-idf/export.sh"
           cd "$GITHUB_WORKSPACE"
           idf.py set-target esp32s3
+
+          # zorxx/neopixel 1.0.10 的 CMakeLists 只写了 PRIV_REQUIRES driver，
+          # 而 IDF 6.x 把 I2S 拆成 esp_driver_i2s 组件，导致 driver/i2s_std.h 找不到。
+          # set-target 之后组件才会被下载下来，所以补丁必须放在这之后、build 之前。
+          # 直接用官方 1.2.0 的正确写法覆盖，避免依赖 1.0.10 原文做字符串匹配。
+          cat > managed_components/zorxx__neopixel/CMakeLists.txt <<'EOF'
+set(priv_requires)
+if("${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}" VERSION_GREATER_EQUAL "5.3")
+    list(APPEND priv_requires "esp_driver_i2s")
+else()
+    list(APPEND priv_requires "driver")
+endif()
+idf_component_register(SRCS "neopixel.c" INCLUDE_DIRS "." PRIV_REQUIRES ${priv_requires})
+EOF
+
           idf.py build
 
       - name: Merge into one flashable binary
